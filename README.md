@@ -70,7 +70,7 @@ docker build -t transitcore . && docker run -p 8000:8000 transitcore
 
 A stop can be a search result, an ID, or a clear name. A vague name raises `AmbiguousStopError` with suggestions. All errors derive from `TransitError`.
 
-Settings are environment variables, listed in [.env.example](.env.example).
+Settings are environment variables, listed in [.env.example](.env.example). Copy it to `.env` and load it with `uv run --env-file .env ...`; the library does not read the file by itself.
 
 ## Test
 
