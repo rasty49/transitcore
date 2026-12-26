@@ -1,0 +1,34 @@
+# Long-distance sections where the Deutschlandticket is reported to be accepted.
+# Taken from press reports (Travelbook, web.de, December 2026) and NOT confirmed at
+# bahn.de. Matching legs are therefore judged "unknown", not "eligible".
+# A leg matches if both ends start with a listed town and its category is listed.
+
+[[exception]]
+categories = ["IC"]
+towns = ["Stuttgart", "Singen", "Konstanz"]
+valid_from = 2026-12-13
+
+[[exception]]
+categories = ["IC", "ICE"]
+towns = ["Rostock", "Ribnitz-Damgarten", "Velgast", "Stralsund"]
+valid_from = 2026-12-13
+
+[[exception]]
+categories = ["ICE"]
+towns = ["Rostock", "Schwerin", "Hamburg"]
+valid_from = 2026-12-13
+
+[[exception]]
+categories = ["IC"]
+towns = ["Dresden", "Freiberg", "Chemnitz"]
+valid_from = 2026-12-13
+
+[[exception]]
+categories = ["IC"]
+towns = ["Bremen", "Oldenburg", "Leer", "Emden", "Norden", "Norddeich"]
+valid_from = 2026-12-13
+
+[[exception]] # Reported to have ended with the timetable change.
+categories = ["IC"]
+towns = ["Dortmund", "Witten", "Letmathe", "Altena", "Werdohl", "Plettenberg", "Finnentrop", "Lennestadt", "Kreuztal", "Siegen", "Dillenburg"]
+valid_to = 2026-12-12
