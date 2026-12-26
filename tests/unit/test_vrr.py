@@ -10,7 +10,16 @@ import pytest
 
 from tests import payloads as p
 from tests.conftest import FakeEfa
-from transitcore import GeoPoint, TimeStatus, TransitClient, TransportMode
+from transitcore import (
+    EventTime,
+    GeoPoint,
+    Leg,
+    Stop,
+    StopCall,
+    TimeStatus,
+    TransitClient,
+    TransportMode,
+)
 from transitcore.errors import (
     AmbiguousStopError,
     InvalidArgumentError,
@@ -596,6 +605,7 @@ def test_a_leg_is_cancelled_if_either_end_is(end: str) -> None:
     stop = Stop(id="de:1:1", name="Test", provider="test")
     normal, cancelled = EventTime(planned=WHEN), EventTime(planned=WHEN, cancelled=True)
     leg = Leg(
+        line=None,
         origin=StopCall(stop=stop, departure=cancelled if end == "departure" else normal),
         destination=StopCall(stop=stop, arrival=cancelled if end == "arrival" else normal),
         duration=timedelta(minutes=5),
