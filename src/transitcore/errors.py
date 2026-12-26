@@ -13,7 +13,11 @@ class TransitError(Exception):
 
 
 class ConfigurationError(TransitError):
-    """The library is not configured correctly, e.g. a required contact is missing."""
+    """The library is not configured correctly, or the client is already closed."""
+
+
+class InvalidArgumentError(TransitError, ValueError):
+    """The question itself makes no sense, e.g. a time without a time zone."""
 
 
 class UnsupportedCapabilityError(TransitError):

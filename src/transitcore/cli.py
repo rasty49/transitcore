@@ -12,36 +12,46 @@ from datetime import datetime
 from transitcore.client import TransitClient
 from transitcore.errors import TransitError
 from transitcore.models import Disruption, EventTime, Journey, Stop, StopEvent, TimeStatus
-from transitcore.timeutil import BERLIN, to_berlin
+from transitcore.timeutil import from_german_clock, to_berlin
 
 Record = Stop | StopEvent | Journey | Disruption
 
 
 def _parser() -> argparse.ArgumentParser:
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--json", action="store_true", help="print full records as JSON")
+    shared.add_argument("--provider", help="vrr (default) or demo, an invented town, offline")
     parser = argparse.ArgumentParser(prog="transitcore", description=__doc__)
-    parser.add_argument("--json", action="store_true", help="print full records as JSON")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    search = commands.add_parser("search", help="find stops by name")
+    search = commands.add_parser("search", help="find stops by name", parents=[shared])
     search.add_argument("query")
     for name in ("departures", "arrivals"):
-        board = commands.add_parser(name, help=f"show {name}")
+        board = commands.add_parser(name, help=f"show {name}", parents=[shared])
         board.add_argument("stop")
         board.add_argument("--limit", type=int, default=10)
         board.add_argument("--when", type=_local_time, help="e.g. 2026-12-28T09:00, German time")
-    disruptions = commands.add_parser("disruptions", help="show messages for a stop")
+    disruptions = commands.add_parser(
+        "disruptions", help="show messages for a stop", parents=[shared]
+    )
     disruptions.add_argument("stop")
-    journeys = commands.add_parser("journeys", help="plan a journey")
+    journeys = commands.add_parser("journeys", help="plan a journey", parents=[shared])
     journeys.add_argument("origin")
     journeys.add_argument("destination")
-    journeys.add_argument("--when", type=_local_time, help="departure, German time")
+    journeys.add_argument("--limit", type=int, default=3)
+    moment = journeys.add_mutually_exclusive_group()
+    moment.add_argument("--when", type=_local_time, help="departure, German time")
+    moment.add_argument("--arrive-by", type=_local_time, help="latest arrival, German time")
     journeys.add_argument("--dticket", action="store_true", help="Deutschlandticket only")
     return parser
 
 
 def _local_time(text: str) -> datetime:
-    value = datetime.fromisoformat(text)
-    return value if value.tzinfo else value.replace(tzinfo=BERLIN)
+    try:
+        value = datetime.fromisoformat(text)
+        return value if value.tzinfo else from_german_clock(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
 async def _query(client: TransitClient, args: argparse.Namespace) -> Sequence[Record]:
@@ -58,7 +68,9 @@ async def _query(client: TransitClient, args: argparse.Namespace) -> Sequence[Re
             return await client.journeys(
                 args.origin,
                 args.destination,
-                when=args.when,
+                when=args.arrive_by or args.when,
+                arrive_by=args.arrive_by is not None,
+                limit=args.limit,
                 deutschlandticket_only=args.dticket,
             )
 
@@ -87,6 +99,10 @@ def _line(record: Record) -> str:
             return f"- {record.title}\n  {record.text}"
         case Journey():
             lines = " > ".join(leg.line.name if leg.line else "walk" for leg in record.legs)
+            if record.cancelled:
+                lines += "  CANCELLED"
+            elif record.has_missed_connection:
+                lines += "  CONNECTION MISSED"
             return (
                 f"{_time(record.departure)} -> {_time(record.arrival)}  {lines}  "
                 f"[Deutschlandticket: {record.deutschlandticket.status}]"
@@ -94,12 +110,12 @@ def _line(record: Record) -> str:
 
 
 async def _run(args: argparse.Namespace, client: TransitClient | None) -> int:
-    async with client or TransitClient() as active:
-        try:
+    try:
+        async with client or TransitClient(args.provider) as active:
             records = await _query(active, args)
-        except (TransitError, ValueError) as error:
-            print(f"Error: {error}", file=sys.stderr)
-            return 1
+    except TransitError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
     if args.json:
         dumped = [record.model_dump(mode="json") for record in records]
         print(json.dumps(dumped, ensure_ascii=False, indent=2))
@@ -108,6 +124,10 @@ async def _run(args: argparse.Namespace, client: TransitClient | None) -> int:
     else:
         for record in records:
             print(_line(record))
+        # Providers require their name next to the data.
+        sources = {r.provenance.attribution for r in records if not isinstance(r, Stop)}
+        for source in sorted(sources):
+            print(f"\n{source}")
     return 0
 
 

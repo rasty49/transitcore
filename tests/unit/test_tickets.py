@@ -61,6 +61,8 @@ def make_leg(
         (make_leg(TransportMode.ON_DEMAND), "unknown"),
         (make_leg(TransportMode.RAIL_REPLACEMENT), "unknown"),
         (make_leg(TransportMode.OTHER), "unknown"),
+        (make_leg(TransportMode.REGIONAL_RAIL), "unknown"),
+        (make_leg(TransportMode.COMMUNITY_BUS), "unknown"),
         (make_leg(TransportMode.REGIONAL_RAIL, "RE", country="nl"), "unknown"),
     ],
 )
@@ -78,6 +80,14 @@ def test_reported_exception_expires(day: datetime, expected: str) -> None:
     ends = ("Dortmund Hbf", "Siegen Hbf")
     leg = make_leg(TransportMode.LONG_DISTANCE_RAIL, "IC", ends=ends, day=day)
     assert judge_leg(leg).status == expected
+
+
+def test_crossing_the_border_is_unknown() -> None:
+    leg = make_leg(category="RE")
+    abroad = leg.destination.model_copy(
+        update={"stop": Stop(id="nl:1:Venlo", name="Venlo", provider="test")}
+    )
+    assert judge_leg(leg.model_copy(update={"destination": abroad})).status == "unknown"
 
 
 def test_validity_uses_the_german_date() -> None:
@@ -98,7 +108,7 @@ def test_exception_needs_both_ends_and_the_category() -> None:
 
 
 def test_journey_takes_the_worst_leg() -> None:
-    good = make_leg()
+    good = make_leg(category="RE")
     unclear = make_leg(TransportMode.ON_DEMAND)
     bad = make_leg(TransportMode.LONG_DISTANCE_RAIL, "ICE")
     assert judge_journey([good, good]).status is TicketStatus.ELIGIBLE

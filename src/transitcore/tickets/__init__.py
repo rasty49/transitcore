@@ -81,6 +81,8 @@ def judge_leg(leg: Leg) -> TicketVerdict:
         return _verdict(TicketStatus.NOT_ELIGIBLE, f"{line.name} is a flight")
     if line.mode not in _COVERED_MODES:
         return _verdict(TicketStatus.UNKNOWN, f"{line.name}: no general rule for {line.mode}")
+    if line.mode is TransportMode.REGIONAL_RAIL and not category:
+        return _verdict(TicketStatus.UNKNOWN, f"{line.name}: the train category is missing")
     if not all(call.stop.id.startswith("de:") for call in (leg.origin, leg.destination)):
         return _verdict(TicketStatus.UNKNOWN, f"{line.name} may leave Germany")
     return _verdict(TicketStatus.ELIGIBLE, f"{line.name} is regional or local transport")

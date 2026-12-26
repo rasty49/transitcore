@@ -17,7 +17,7 @@ UtcDatetime = Annotated[AwareDatetime, AfterValidator(to_utc)]
 
 
 class _Model(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, use_attribute_docstrings=True)
 
 
 class TransportMode(StrEnum):
@@ -27,6 +27,8 @@ class TransportMode(StrEnum):
     SUBWAY = "subway"
     TRAM = "tram"
     BUS = "bus"
+    COMMUNITY_BUS = "community_bus"
+    """Run by volunteers ("Bürgerbus"), often with its own fares."""
     RAIL_REPLACEMENT = "rail_replacement"
     ON_DEMAND = "on_demand"
     CABLE = "cable"
@@ -52,7 +54,9 @@ class Provenance(_Model):
 
     provider: str
     observed_at: UtcDatetime
+    """When the provider answered. A cached record keeps the original time."""
     attribution: str
+    """Show this text next to the data."""
     source_url: str
     terms_url: str
 
@@ -66,6 +70,7 @@ class Stop(_Model):
     id: str
     name: str
     provider: str
+    """Which provider the ID belongs to. IDs of different providers do not mix."""
     location: GeoPoint | None = None
     modes: frozenset[TransportMode] = frozenset()
     match_quality: int | None = None
@@ -93,7 +98,9 @@ class EventTime(_Model):
 
     planned: UtcDatetime
     predicted: UtcDatetime | None = None
+    """Live estimate. ``None`` means there is no live data."""
     actual: UtcDatetime | None = None
+    """Confirmed time. No provider supplies it yet."""
     cancelled: bool = False
 
     @computed_field  # type: ignore[prop-decorator]

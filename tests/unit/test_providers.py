@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import json
 import logging
+from functools import partial
+from typing import cast
 
+import httpx
 import pytest
 
 from transitcore import Capability, Provider, Settings, Stop, TransitClient
 from transitcore.client import _user_agent
 from transitcore.errors import ConfigurationError, UnsupportedCapabilityError
-from transitcore.log import JsonFormatter, log_event
+from transitcore.log import JsonFormatter, configure_json_logging, log_event, logger
 from transitcore.models import GeoPoint
-from transitcore.providers import VrrProvider
+from transitcore.providers import DemoProvider, VrrProvider
 
 METHODS = {
     Capability.STOP_SEARCH: "search_stops",
@@ -29,7 +32,7 @@ class SearchOnly(Provider):
         return [Stop(id="1", name=query, provider=self.name)]
 
 
-@pytest.mark.parametrize("provider", [VrrProvider, SearchOnly])
+@pytest.mark.parametrize("provider", [VrrProvider, DemoProvider, SearchOnly])
 def test_declared_capabilities_match_the_code(provider: type[Provider]) -> None:
     implemented = {
         capability
@@ -81,3 +84,45 @@ def test_json_log_contains_structured_fields(caplog: pytest.LogCaptureFixture) -
         log_event(logging.INFO, "http_retry", attempt=2)
     entry = json.loads(JsonFormatter().format(caplog.records[0]))
     assert (entry["event"], entry["attempt"], entry["level"]) == ("http_retry", 2, "info")
+
+
+async def test_real_client_is_wired_as_documented(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The settings and the terms of VRR must reach the code that sends requests."""
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"stopEvents": []})
+
+    monkeypatch.setattr(
+        "transitcore.client.httpx.AsyncClient",
+        partial(httpx.AsyncClient, transport=httpx.MockTransport(answer)),
+    )
+    now = [0.0]
+    settings = Settings(rate_per_second=3, rate_burst=4, contact="https://example.org")
+    async with TransitClient("vrr", settings=settings) as client:
+        fetcher = cast(VrrProvider, client._provider)._fetcher
+        fetcher._cache._clock = lambda: now[0]
+        assert (fetcher._limiter._rate, fetcher._limiter._burst) == (3, 4)
+        await client.departures("de:1:1")
+        await client.departures("de:1:1")
+        assert len(seen) == 1, "answers are reused for a moment"
+        now[0] = 21
+        await client.departures("de:1:1")
+        assert len(seen) == 2, "live data is kept for 20 seconds only"
+    assert "example.org" in seen[0].headers["User-Agent"]
+    assert client._http is not None
+    assert client._http.is_closed
+
+
+async def test_settings_and_own_provider_exclude_each_other() -> None:
+    with pytest.raises(ConfigurationError, match="no effect"):
+        TransitClient(SearchOnly(), settings=Settings())
+
+
+def test_json_logging_is_set_up_once() -> None:
+    before = list(logger.handlers)
+    configure_json_logging()
+    configure_json_logging()
+    assert len(logger.handlers) == len(before) + 1
+    logger.handlers[:] = before

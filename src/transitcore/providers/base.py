@@ -16,7 +16,6 @@ class Capability(StrEnum):
     STOP_EVENTS = "stop_events"
     JOURNEYS = "journeys"
     DISRUPTIONS = "disruptions"
-    REACHABILITY = "reachability"
 
 
 class Provider:
@@ -48,8 +47,9 @@ class Provider:
         when: datetime | None,
         arrive_by: bool,
         limit: int,
-        local_transport_only: bool,
+        deutschlandticket_only: bool,
     ) -> list[Journey]:
+        """Soonest first. With ``deutschlandticket_only`` every journey must be clearly covered."""
         raise self._unsupported(Capability.JOURNEYS)
 
     async def disruptions(self, stop_id: str) -> list[Disruption]:
@@ -59,9 +59,10 @@ class Provider:
         """Whether ``text`` is a stop ID of this provider rather than a name."""
         return False
 
-    def is_clear_match(self, best: Stop, query: str) -> bool:
-        """Whether the best search result can be used without asking the user."""
-        return _letters(best.name) == _letters(query)
+    def is_clear_match(self, matches: list[Stop], query: str) -> bool:
+        """Whether the first search result can be used without asking the user."""
+        same = [stop for stop in matches if _letters(stop.name) == _letters(query)]
+        return len(same) == 1 and same[0] == matches[0]
 
     def _unsupported(self, capability: Capability) -> UnsupportedCapabilityError:
         return UnsupportedCapabilityError(f"Provider {self.name!r} does not support {capability}")

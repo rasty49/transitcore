@@ -8,9 +8,11 @@ long-term storage are not allowed, which is why cache lifetimes are short.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any, ClassVar
 
+from transitcore.errors import InvalidResponseError
 from transitcore.http import Fetched, HttpFetcher
 from transitcore.models import (
     Disruption,
@@ -20,6 +22,7 @@ from transitcore.models import (
     Stop,
     StopEvent,
     StopEventKind,
+    TicketStatus,
 )
 from transitcore.providers.base import Capability, Provider
 from transitcore.providers.vrr_parse import (
@@ -39,6 +42,7 @@ _STOP_ID = re.compile(r"[a-z]{2}:\d+:\d+(:.*)?")
 # Observed: the obvious stop for a name scores 917-992, vague matches 180-880.
 _CLEAR_MATCH_QUALITY = 900
 _MAX_JOURNEY_REQUESTS = 3
+_MAX_BOARD = 40
 _TTL_STOPS = 3600.0
 _TTL_LIVE = 20.0
 _TTL_DISRUPTIONS = 120.0
@@ -63,20 +67,22 @@ class VrrProvider(Provider):
     def is_stop_id(self, text: str) -> bool:
         return _STOP_ID.fullmatch(text) is not None
 
-    def is_clear_match(self, best: Stop, query: str) -> bool:
-        good_score = (best.match_quality or 0) >= _CLEAR_MATCH_QUALITY
-        return good_score or super().is_clear_match(best, query)
+    def is_clear_match(self, matches: list[Stop], query: str) -> bool:
+        score, *others = [stop.match_quality or 0 for stop in matches]
+        good_score = score >= _CLEAR_MATCH_QUALITY and score not in others
+        return good_score or super().is_clear_match(matches, query)
 
     async def search_stops(self, query: str, *, limit: int) -> list[Stop]:
-        fetched = await self._get(
+        stops = await self._get(
             "XML_STOPFINDER_REQUEST",
             {"type_sf": "any", "name_sf": query, "anyObjFilter_sf": 2},
             ttl=_TTL_STOPS,
+            parse=lambda fetched: parse_stops(fetched.data),
         )
-        return parse_stops(fetched.data)[:limit]
+        return stops[:limit]
 
     async def nearby_stops(self, point: GeoPoint, *, radius_m: int, limit: int) -> list[Stop]:
-        fetched = await self._get(
+        stops = await self._get(
             "XML_COORD_REQUEST",
             {
                 "coord": _coordinate(point),
@@ -86,28 +92,41 @@ class VrrProvider(Provider):
                 "max": limit,
             },
             ttl=_TTL_STOPS,
+            parse=lambda fetched: parse_stops(fetched.data),
         )
-        stops = parse_stops(fetched.data)
         return sorted(stops, key=lambda stop: stop.distance_m or 0)[:limit]
 
     async def stop_events(
         self, stop_id: str, *, kind: StopEventKind, when: datetime | None, limit: int
     ) -> list[StopEvent]:
+        repeated_hour = when is not None and _is_second_of_two(when)
         params: dict[str, str | int] = {
             "type_dm": "any",
             "name_dm": stop_id,
             "mode": "direct",
             "useRealtime": 1,
-            "limit": limit,
+            "limit": _MAX_BOARD if repeated_hour else limit,
             "itdDateTimeDepArr": "dep" if kind is StopEventKind.DEPARTURE else "arr",
             **_when_params(when),
         }
-        fetched = await self._get("XML_DM_REQUEST", params, ttl=_TTL_LIVE)
-        events = parse_stop_events(fetched.data, stop_id, kind, self._provenance(fetched))
-        if when is not None:
-            earliest = to_utc(when) - timedelta(minutes=1)
-            events = [event for event in events if event.time.expected >= earliest]
-        return events[:limit]
+        events = await self._get(
+            "XML_DM_REQUEST",
+            params,
+            ttl=_TTL_LIVE,
+            parse=lambda fetched: parse_stop_events(
+                fetched.data, stop_id, kind, self._provenance(fetched)
+            ),
+        )
+        if when is None:
+            return events[:limit]
+        earliest = to_utc(when) - timedelta(minutes=1)
+        kept = [event for event in events if event.time.expected >= earliest]
+        if repeated_hour and events and not kept:
+            raise InvalidResponseError(
+                "VRR answered for the first of the two hours when the clock goes back. "
+                "Ask again from 03:00."
+            )
+        return kept[:limit]
 
     async def journeys(
         self,
@@ -117,7 +136,7 @@ class VrrProvider(Provider):
         when: datetime | None,
         arrive_by: bool,
         limit: int,
-        local_transport_only: bool,
+        deutschlandticket_only: bool,
     ) -> list[Journey]:
         params: dict[str, str | int] = {
             **_place_params("origin", origin),
@@ -126,46 +145,70 @@ class VrrProvider(Provider):
             "useRealtime": 1,
             "itdTripDateTimeDepArr": "arr" if arrive_by else "dep",
         }
-        if local_transport_only:
+        if deutschlandticket_only:
             # 14, 15 and 16 are the long-distance rail classes.
             params |= {"excludedMeans": "checkbox"}
             params |= {f"exclMOT_{number}": 1 for number in (14, 15, 16)}
         # EFA returns at most three journeys, sometimes including one just outside the
-        # requested time. Ask again from the last departure until the limit is met.
-        found: dict[object, Journey] = {}
-        start = when
+        # requested time. Ask again, later or earlier, until the limit is met.
+        seen: set[object] = set()
+        found: list[Journey] = []
+        moment = when
         for _ in range(_MAX_JOURNEY_REQUESTS):
-            fetched = await self._get(
-                "XML_TRIP_REQUEST2", {**params, **_when_params(start)}, ttl=_TTL_LIVE
+            batch, asked_at = await self._get(
+                "XML_TRIP_REQUEST2",
+                {**params, **_when_params(moment)},
+                ttl=_TTL_LIVE,
+                parse=lambda fetched: (
+                    parse_journeys(fetched.data, self._provenance(fetched)),
+                    fetched.observed_at,
+                ),
             )
-            limit_time = to_utc(when) if when is not None else fetched.observed_at
-            batch = parse_journeys(fetched.data, self._provenance(fetched))
-            before = len(found)
-            for journey in batch:
-                if _fits(journey, limit_time, arrive_by=arrive_by):
-                    found.setdefault(_journey_key(journey), journey)
-            departures = [j.departure.planned for j in batch if j.departure is not None]
-            exhausted = not departures or (len(found) == before and start is not None)
-            if len(found) >= limit or arrive_by or exhausted:
+            limit_time = asked_at if when is None else to_utc(when)
+            new = [journey for journey in batch if _journey_key(journey) not in seen]
+            seen.update(_journey_key(journey) for journey in new)
+            found += [
+                journey
+                for journey in new
+                if _fits(journey, limit_time, arrive_by=arrive_by)
+                and (
+                    not deutschlandticket_only
+                    or journey.deutschlandticket.status is TicketStatus.ELIGIBLE
+                )
+            ]
+            times = [j.arrival if arrive_by else j.departure for j in batch]
+            planned = [time.planned for time in times if time is not None]
+            if len(found) >= limit or not new or not planned:
                 break
-            start = max(departures) + timedelta(minutes=1)
-        return list(found.values())[:limit]
+            minute = timedelta(minutes=1)
+            moment = min(planned) - minute if arrive_by else max(planned) + minute
+        found.sort(key=_departs)
+        return found[-limit:] if arrive_by else found[:limit]
 
     async def disruptions(self, stop_id: str) -> list[Disruption]:
-        fetched = await self._get(
+        return await self._get(
             "XML_ADDINFO_REQUEST",
             {"filterPublicationStatus": "current", "itdLPxx_selStop": stop_id},
             ttl=_TTL_DISRUPTIONS,
+            parse=lambda fetched: parse_disruptions(fetched.data, self._provenance(fetched)),
         )
-        return parse_disruptions(fetched.data, self._provenance(fetched))
 
-    async def _get(self, endpoint: str, params: dict[str, str | int], *, ttl: float) -> Fetched:
-        fetched = await self._fetcher.get_json(
-            self._base_url + endpoint, {**_COMMON, **params}, ttl=ttl
+    async def _get[T](
+        self,
+        endpoint: str,
+        params: dict[str, str | int],
+        *,
+        ttl: float,
+        parse: Callable[[Fetched], T],
+    ) -> T:
+        def checked(fetched: Fetched) -> T:
+            if not isinstance(fetched.data, dict):
+                raise InvalidResponseError("VRR did not send a JSON object")
+            return parse(fetched)
+
+        return await self._fetcher.get(
+            self._base_url + endpoint, {**_COMMON, **params}, ttl=ttl, parse=checked
         )
-        if not isinstance(fetched.data, dict):
-            return Fetched({}, fetched.observed_at)
-        return fetched
 
     def _provenance(self, fetched: Fetched) -> Provenance:
         return Provenance(
@@ -188,9 +231,18 @@ def _journey_key(journey: Journey) -> object:
 def _fits(journey: Journey, limit_time: datetime, *, arrive_by: bool) -> bool:
     """Whether a journey can still be caught, or arrives in time with ``arrive_by``."""
     if arrive_by:
-        return journey.arrival is None or journey.arrival.planned <= limit_time
+        return journey.arrival is not None and journey.arrival.expected <= limit_time
     departure = journey.departure
     return departure is None or departure.expected >= limit_time - timedelta(minutes=1)
+
+
+def _departs(journey: Journey) -> float:
+    return journey.departure.planned.timestamp() if journey.departure else 0.0
+
+
+def _is_second_of_two(when: datetime) -> bool:
+    """Whether this is the second pass through the hour that the autumn clock change repeats."""
+    return to_berlin(when).fold == 1
 
 
 def _coordinate(point: GeoPoint) -> str:
@@ -207,7 +259,7 @@ def _when_params(when: datetime | None) -> dict[str, str | int]:
     """EFA takes German wall-clock time without an offset.
 
     In the repeated hour when summer time ends, both instants look the same to EFA.
-    ``stop_events`` drops results that are too early; journeys cannot be corrected.
+    ``stop_events`` drops results of the first hour. Journeys cannot be corrected.
     """
     if when is None:
         return {}

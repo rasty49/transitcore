@@ -8,9 +8,15 @@ from types import TracebackType
 from typing import Self
 
 import httpx
+from pydantic import ValidationError
 
 from transitcore.config import Settings
-from transitcore.errors import AmbiguousStopError, ConfigurationError, StopNotFoundError
+from transitcore.errors import (
+    AmbiguousStopError,
+    ConfigurationError,
+    InvalidArgumentError,
+    StopNotFoundError,
+)
 from transitcore.http import HttpFetcher, RateLimiter
 from transitcore.models import (
     Disruption,
@@ -21,7 +27,7 @@ from transitcore.models import (
     StopEventKind,
     TicketStatus,
 )
-from transitcore.providers import Capability, Provider, VrrProvider
+from transitcore.providers import Capability, DemoProvider, Provider, VrrProvider
 from transitcore.timeutil import to_utc
 
 StopLike = Stop | str
@@ -31,20 +37,30 @@ StopLike = Stop | str
 class TransitClient:
     """Asks one provider for public transport data.
 
-        async with TransitClient(provider="vrr") as client:
+        async with TransitClient() as client:
             departures = await client.departures("Bochum Hbf")
 
-    Pass a ``Provider`` instance instead of a name to use your own or a fake one.
+    ``"vrr"``, the default, asks the live service. ``"demo"`` is an invented town that works
+    offline. Pass a ``Provider`` instance to use your own.
     """
 
-    def __init__(self, provider: str | Provider = "vrr", *, settings: Settings | None = None):
+    def __init__(self, provider: str | Provider | None = None, *, settings: Settings | None = None):
         self._http: httpx.AsyncClient | None = None
         if isinstance(provider, Provider):
+            if settings is not None:
+                raise ConfigurationError("Settings have no effect on your own provider")
             self._provider = provider
             return
+        try:
+            settings = settings or Settings()
+        except ValidationError as error:
+            raise ConfigurationError(f"Invalid TRANSITCORE_* setting: {error}") from error
+        provider = provider or settings.provider
+        if provider == "demo":
+            self._provider = DemoProvider()
+            return
         if provider != "vrr":
-            raise ConfigurationError(f"Unknown provider {provider!r}. Available: 'vrr'")
-        settings = settings or Settings()
+            raise ConfigurationError(f"Unknown provider {provider!r}. Available: 'vrr', 'demo'")
         self._http = httpx.AsyncClient(
             timeout=settings.timeout_seconds,
             headers={"User-Agent": _user_agent(settings.contact)},
@@ -53,6 +69,7 @@ class TransitClient:
             self._http,
             RateLimiter(settings.rate_per_second, settings.rate_burst),
             max_attempts=settings.max_attempts,
+            max_seconds=settings.max_seconds,
             cache_entries=settings.cache_entries,
         )
         self._provider = VrrProvider(fetcher, settings.vrr_base_url)
@@ -83,14 +100,17 @@ class TransitClient:
     async def search_stations(self, query: str, *, limit: int = 10) -> list[Stop]:
         """Find stops by name, best match first. Returns an empty list if none match."""
         if not query.strip():
-            raise ValueError("query must not be empty")
+            raise InvalidArgumentError("query must not be empty")
         return await self._provider.search_stops(query.strip(), limit=_positive(limit))
 
     async def nearby(
         self, lat: float, lon: float, *, radius_m: int = 500, limit: int = 10
     ) -> list[Stop]:
         """Find stops around a coordinate, nearest first."""
-        point = GeoPoint(lat=lat, lon=lon)
+        try:
+            point = GeoPoint(lat=lat, lon=lon)
+        except ValidationError as error:
+            raise InvalidArgumentError(f"No such place on Earth: {lat}, {lon}") from error
         return await self._provider.nearby_stops(
             point, radius_m=_positive(radius_m), limit=_positive(limit)
         )
@@ -121,17 +141,17 @@ class TransitClient:
 
         ``deutschlandticket_only`` avoids long-distance trains and drops every journey
         that is not clearly covered, including those with an unknown verdict.
-        Fewer than ``limit`` journeys may be returned.
+        Fewer than ``limit`` journeys may be returned. VRR gives at most nine.
         """
         if arrive_by and when is None:
-            raise ValueError("arrive_by needs a time in 'when'")
+            raise InvalidArgumentError("arrive_by needs a time in 'when'")
         journeys = await self._provider.journeys(
             await self._place(origin),
             await self._place(destination),
             when=_checked_time(when),
             arrive_by=arrive_by,
             limit=_positive(limit),
-            local_transport_only=deutschlandticket_only,
+            deutschlandticket_only=deutschlandticket_only,
         )
         if deutschlandticket_only:
             journeys = [j for j in journeys if j.deutschlandticket.status is TicketStatus.ELIGIBLE]
@@ -155,7 +175,7 @@ class TransitClient:
         """Turn a stop, ID or name into an ID. Unclear names raise instead of guessing."""
         if isinstance(stop, Stop):
             if stop.provider != self._provider.name:
-                raise ValueError(
+                raise InvalidArgumentError(
                     f"{stop.name!r} belongs to provider {stop.provider!r}, "
                     f"but this client uses {self._provider.name!r}"
                 )
@@ -165,7 +185,7 @@ class TransitClient:
         matches = await self.search_stations(stop)
         if not matches:
             raise StopNotFoundError(f"No stop found for {stop!r}")
-        if not self._provider.is_clear_match(matches[0], stop):
+        if not self._provider.is_clear_match(matches, stop):
             raise AmbiguousStopError(stop, matches)
         return matches[0].id
 
@@ -176,10 +196,17 @@ def _user_agent(contact: str) -> str:
 
 
 def _checked_time(when: datetime | None) -> datetime | None:
-    return None if when is None else to_utc(when)
+    if when is None:
+        return None
+    if not 2000 <= when.year < 2100:
+        raise InvalidArgumentError(f"No timetable covers the year {when.year}")
+    try:
+        return to_utc(when)
+    except ValueError as error:
+        raise InvalidArgumentError(str(error)) from error
 
 
 def _positive(value: int) -> int:
     if value < 1:
-        raise ValueError("limits and distances must be at least 1")
+        raise InvalidArgumentError("limits and distances must be at least 1")
     return value

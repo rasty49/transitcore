@@ -33,6 +33,9 @@ class JsonFormatter(logging.Formatter):
 
 
 def configure_json_logging(level: int = logging.INFO) -> None:
+    """Log to stderr as JSON. Calling it twice does not log twice."""
+    if any(isinstance(handler.formatter, JsonFormatter) for handler in logger.handlers):
+        return
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(JsonFormatter())
     logger.addHandler(handler)

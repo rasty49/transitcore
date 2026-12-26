@@ -20,5 +20,18 @@ def to_berlin(value: datetime) -> datetime:
     return to_utc(value).astimezone(BERLIN)
 
 
+def from_german_clock(value: datetime) -> datetime:
+    """Read a time without zone as German local time.
+
+    02:30 does not exist on the night when summer time starts, so it is rejected.
+    """
+    local = value.replace(tzinfo=BERLIN)
+    if to_berlin(local).replace(tzinfo=None) != value:
+        raise ValueError(
+            f"{value:%H:%M} does not exist on {value:%d %B %Y}: the clock goes forward"
+        )
+    return local
+
+
 def now_utc() -> datetime:
     return datetime.now(UTC)

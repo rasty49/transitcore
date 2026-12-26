@@ -6,6 +6,7 @@ Behaviour of the API that shaped this module, observed on 2026-12-26:
 * Successful stop searches also carry error -8011 with empty text, so a message only
   counts as an error when the expected result is missing.
 * A departure request for an unknown stop returns unrelated fuzzy matches.
+* Footpaths carry no live flag, even after a late vehicle.
 * ``trainType`` is wrong for some trams and subways, so it is used for rail only.
 * Trips without live tracking still carry an "estimated" time copied from the plan.
   Only records flagged as monitored count as predictions.
@@ -44,6 +45,7 @@ from transitcore.tickets import judge_journey
 PROVIDER = "vrr"
 _NO_MATCH = -8020
 _MULTIPLE_MATCHES = -8011
+_HARMLESS = frozenset({_NO_MATCH, _MULTIPLE_MATCHES})
 _FOOTPATH_CLASSES = frozenset({99, 100})
 
 # EFA product classes. 11 ("other") and unknown numbers fall back to OTHER.
@@ -65,7 +67,7 @@ MODES: dict[int, TransportMode] = {
     15: TransportMode.LONG_DISTANCE_RAIL,
     16: TransportMode.LONG_DISTANCE_RAIL,
     17: TransportMode.RAIL_REPLACEMENT,
-    19: TransportMode.BUS,
+    19: TransportMode.COMMUNITY_BUS,
 }
 _RAIL = frozenset(
     {TransportMode.REGIONAL_RAIL, TransportMode.SUBURBAN_RAIL, TransportMode.LONG_DISTANCE_RAIL}
@@ -77,8 +79,8 @@ Json = dict[str, Any]
 def parse_stops(data: Json) -> list[Stop]:
     """Stops from a search or nearby request, best match first."""
     locations = data.get("locations")
-    if locations is None:
-        _raise_for_message(data)
+    if not locations:
+        _raise_for_message(data, required="locations")
         return []
     stops = _parse_each([loc for loc in locations if loc.get("type") == "stop"], _stop)
     return sorted(stops, key=lambda stop: -(stop.match_quality or 0))
@@ -89,8 +91,9 @@ def parse_stop_events(
 ) -> list[StopEvent]:
     events = data.get("stopEvents")
     if events is None:
+        _raise_for_message(data, required="locations")
         # Either nothing runs, or EFA did not know the ID and returned lookalikes.
-        if any(loc.get("id") == stop_id for loc in data.get("locations", [])):
+        if any(loc.get("id") == stop_id for loc in data.get("locations") or []):
             return []
         raise StopNotFoundError(f"VRR does not know the stop {stop_id!r}")
     return _parse_each(events, lambda event: _stop_event(event, kind, provenance))
@@ -99,28 +102,38 @@ def parse_stop_events(
 def parse_journeys(data: Json, provenance: Provenance) -> list[Journey]:
     journeys = data.get("journeys")
     if journeys is None:
-        _raise_for_message(data)
+        if _MULTIPLE_MATCHES in _error_codes(data):
+            # We always send IDs or coordinates, so "multiple matches" means an unknown ID.
+            raise StopNotFoundError("VRR could not resolve the start or the destination")
+        _raise_for_message(data, required="journeys")
         return []
     return _parse_each(journeys, lambda journey: _journey(journey, provenance))
 
 
 def parse_disruptions(data: Json, provenance: Provenance) -> list[Disruption]:
-    infos = data.get("infos") or {}
-    current = infos.get("current", []) if isinstance(infos, dict) else infos
-    return _parse_each(current, lambda info: _disruption(info, provenance))
+    infos = data.get("infos")
+    if not infos:
+        _raise_for_message(data, required="infos")
+        return []
+    current = infos.get("current") if isinstance(infos, dict) else infos
+    return _parse_each(current or [], lambda info: _disruption(info, provenance))
 
 
-def _raise_for_message(data: Json) -> None:
+def _errors(data: Json) -> list[Json]:
+    return [m for m in data.get("systemMessages") or [] if m.get("type") == "error"]
+
+
+def _error_codes(data: Json) -> set[int]:
+    return {message.get("code", 0) for message in _errors(data)}
+
+
+def _raise_for_message(data: Json, *, required: str) -> None:
     """Explain a missing result. Returns silently when it just means "nothing found"."""
-    errors = [m for m in data.get("systemMessages") or [] if m.get("type") == "error"]
-    codes = {message.get("code") for message in errors}
-    texts = "; ".join(f"{message.get('code')} {message.get('text', '')}" for message in errors)
-    if _MULTIPLE_MATCHES in codes:
-        # We always send IDs or coordinates, so "multiple matches" means an unknown ID.
-        raise StopNotFoundError(f"VRR could not resolve a location ({texts.strip()})")
-    if codes and codes != {_NO_MATCH}:
+    serious = [m for m in _errors(data) if m.get("code") not in _HARMLESS]
+    if serious:
+        texts = "; ".join(f"{m.get('code')} {m.get('text', '')}".strip() for m in serious)
         raise InvalidResponseError(f"VRR reported an error: {texts}")
-    if not errors:
+    if required not in data and _NO_MATCH not in _error_codes(data):
         raise InvalidResponseError("VRR response contains neither a result nor an error")
 
 
@@ -150,7 +163,7 @@ def _stop(location: Json) -> Stop:
     classes = location.get("productClasses") or []
     distance = (location.get("properties") or {}).get("distance")
     return Stop(
-        id=location.get("id") or (f"coord:{point.lat},{point.lon}" if point else ""),
+        id=location["id"],
         name=_stop_name(location),
         provider=PROVIDER,
         location=point,
@@ -171,7 +184,7 @@ def _stop_name(location: Json) -> str:
 
 
 def _line(transportation: Json) -> Line:
-    product_class = transportation["product"]["class"]
+    product_class = (transportation.get("product") or {}).get("class", -1)
     mode = MODES.get(product_class, TransportMode.OTHER)
     properties = transportation.get("properties") or {}
     is_rail = mode in _RAIL
@@ -237,7 +250,7 @@ def _stop_event(event: Json, kind: StopEventKind, provenance: Provenance) -> Sto
         time=time,
         planned_platform=planned_platform,
         platform=platform,
-        disruptions=tuple(_disruption(info, provenance) for info in event.get("infos") or []),
+        disruptions=_attached_disruptions(event, provenance),
         provenance=provenance,
     )
 
@@ -256,7 +269,7 @@ def _stop_call(record: Json, *, monitored: bool, cancelled: bool) -> StopCall:
 def _leg(record: Json, provenance: Provenance) -> Leg:
     transportation = record.get("transportation") or {}
     product_class = (transportation.get("product") or {}).get("class")
-    walking = product_class is None or product_class in _FOOTPATH_CLASSES
+    walking = product_class in _FOOTPATH_CLASSES
     # Live and cancellation flags sit on the leg and apply to all of its stops.
     monitored, cancelled = _is_monitored(record), _is_cancelled(record)
 
@@ -272,13 +285,48 @@ def _leg(record: Json, provenance: Provenance) -> Leg:
         intermediate_stops=() if walking else tuple(call(stop) for stop in sequence[1:-1]),
         distance_m=record.get("distance"),
         duration=timedelta(seconds=record["duration"]),
-        disruptions=tuple(_disruption(info, provenance) for info in record.get("infos") or []),
+        disruptions=_attached_disruptions(record, provenance),
     )
 
 
 def _journey(record: Json, provenance: Provenance) -> Journey:
-    legs = tuple(_leg(leg, provenance) for leg in record["legs"])
+    legs = _walks_follow_vehicles([_leg(leg, provenance) for leg in record["legs"]])
     return Journey(legs=legs, deutschlandticket=judge_journey(legs), provenance=provenance)
+
+
+def _walks_follow_vehicles(legs: list[Leg]) -> tuple[Leg, ...]:
+    """Start a walk when the vehicle before it really arrives, not when it should have."""
+    result: list[Leg] = []
+    for leg in legs:
+        before = result[-1].destination.arrival if result else None
+        if leg.is_walk and before is not None and before.delay is not None:
+            leg = leg.model_copy(
+                update={
+                    "origin": _shifted(leg.origin, before.delay),
+                    "destination": _shifted(leg.destination, before.delay),
+                }
+            )
+        result.append(leg)
+    return tuple(result)
+
+
+def _shifted(call: StopCall, delay: timedelta) -> StopCall:
+    def shift(time: EventTime | None) -> EventTime | None:
+        if time is None:
+            return None
+        return time.model_copy(update={"predicted": time.planned + delay})
+
+    return call.model_copy(
+        update={"arrival": shift(call.arrival), "departure": shift(call.departure)}
+    )
+
+
+def _attached_disruptions(record: Json, provenance: Provenance) -> tuple[Disruption, ...]:
+    """A broken message must not hide the train it is attached to."""
+    try:
+        return tuple(_parse_each(record.get("infos") or [], lambda i: _disruption(i, provenance)))
+    except InvalidResponseError:
+        return ()
 
 
 def _disruption(info: Json, provenance: Provenance) -> Disruption:

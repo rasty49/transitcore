@@ -145,7 +145,7 @@ def test_cli_marks_timetable_and_cancelled(
 
 def test_cli_json_and_empty_and_error(efa: FakeEfa, capsys: pytest.CaptureFixture[str]) -> None:
     efa.on("DM_REQUEST", {"stopEvents": [p.event()]})
-    assert main(["--json", "departures", p.ALPHA], make_client(efa)) == 0
+    assert main(["departures", p.ALPHA, "--json"], make_client(efa)) == 0
     assert json.loads(capsys.readouterr().out)[0]["line"]["name"] == "RE1"
     efa.on("DM_REQUEST", {"stopEvents": []})
     assert main(["departures", p.ALPHA], make_client(efa)) == 0
@@ -153,3 +153,69 @@ def test_cli_json_and_empty_and_error(efa: FakeEfa, capsys: pytest.CaptureFixtur
     efa.on("DM_REQUEST", {"locations": []})
     assert main(["departures", p.ALPHA], make_client(efa)) == 1
     assert "does not know" in capsys.readouterr().err
+
+
+def test_bad_questions_are_422_not_500(api: TestClient) -> None:
+    for path, params in (
+        ("stops", {"query": "   "}),
+        ("departures", {"stop": "  "}),
+        ("departures", {"stop": p.ALPHA, "when": "9999-12-31T23:59:59Z"}),
+        ("journeys", {"origin": p.ALPHA, "destination": p.BETA, "arrive_by": True}),
+    ):
+        response = api.get(f"/v1/{path}", params=params)
+        assert (response.status_code, response.json()["error"]) == (422, "InvalidArgumentError")
+
+
+def test_api_passes_every_parameter_on(api: TestClient, efa: FakeEfa) -> None:
+    efa.on("DM_REQUEST", {"stopEvents": []})
+    api.get("/v1/departures", params={"stop": p.ALPHA, "limit": 3, "when": "2026-07-01T10:00:00Z"})
+    assert (efa.params()["limit"], efa.params()["itdTime"]) == ("3", "1200")
+    efa.on("TRIP_REQUEST2", {"journeys": []})
+    api.get(
+        "/v1/journeys",
+        params={
+            "origin": p.ALPHA,
+            "destination": p.BETA,
+            "when": "2026-07-01T10:00:00Z",
+            "arrive_by": True,
+            "deutschlandticket_only": True,
+        },
+    )
+    assert efa.params()["itdTripDateTimeDepArr"] == "arr"
+    assert efa.params()["exclMOT_16"] == "1"
+
+
+def test_cli_passes_limit_and_german_time_on(efa: FakeEfa) -> None:
+    efa.on("DM_REQUEST", {"stopEvents": []})
+    main(["departures", p.ALPHA, "--limit", "3", "--when", "2026-07-01T12:00"], make_client(efa))
+    assert (efa.params()["limit"], efa.params()["itdTime"]) == ("3", "1200")
+
+
+def test_cli_does_not_hide_problems(efa: FakeEfa, capsys: pytest.CaptureFixture[str]) -> None:
+    cancelled = {"legs": [p.leg(), p.leg(isCancelled=True)]}
+    missed = {
+        "legs": [
+            p.leg("2026-07-01T10:05:00Z", arrival_live="2026-07-01T10:45:00Z"),
+            p.leg("2026-07-01T10:35:00Z", "2026-07-01T11:00:00Z"),
+        ]
+    }
+    efa.on("TRIP_REQUEST2", {"journeys": [cancelled, missed]})
+    main(["journeys", p.ALPHA, p.BETA, "--when", "2026-07-01T12:00"], make_client(efa))
+    output = capsys.readouterr().out
+    assert "CANCELLED" in output
+    assert "CONNECTION MISSED" in output
+    assert "VRR" in output.splitlines()[-1], "the source must be named"
+
+
+def test_cli_rejects_a_time_that_does_not_exist(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["departures", "x", "--when", "2027-03-28T02:30"])
+    assert "does not exist" in capsys.readouterr().err
+
+
+def test_cli_explains_bad_settings(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("TRANSITCORE_CONTACT", "Jürgen")
+    assert main(["search", "x"]) == 1
+    assert "plain ASCII" in capsys.readouterr().err

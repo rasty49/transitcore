@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import time
 from collections import OrderedDict
@@ -16,7 +17,12 @@ from typing import Any
 
 import httpx
 
-from transitcore.errors import InvalidResponseError, ProviderUnavailableError, RateLimitedError
+from transitcore.errors import (
+    ConfigurationError,
+    InvalidResponseError,
+    ProviderUnavailableError,
+    RateLimitedError,
+)
 from transitcore.log import log_event
 from transitcore.timeutil import now_utc, to_utc
 
@@ -70,7 +76,7 @@ class Fetched:
 
 
 class _TtlCache:
-    """Least-recently-used cache with a lifetime per entry. All operations are O(1)."""
+    """Least-recently-used cache with a lifetime per entry."""
 
     def __init__(self, max_entries: int, clock: Clock) -> None:
         self._max = max_entries
@@ -89,6 +95,10 @@ class _TtlCache:
         return body, observed_at
 
     def put(self, key: object, body: bytes, observed_at: datetime, ttl: float) -> None:
+        # Forget expired answers at once: VRR's terms ask for deletion after use.
+        now = self._clock()
+        for old in [k for k, (expires, *_) in self._entries.items() if now >= expires]:
+            del self._entries[old]
         self._entries[key] = (self._clock() + ttl, body, observed_at)
         self._entries.move_to_end(key)
         while len(self._entries) > self._max:
@@ -104,6 +114,7 @@ class HttpFetcher:
         limiter: RateLimiter,
         *,
         max_attempts: int = 3,
+        max_seconds: float = 60.0,
         cache_entries: int = 512,
         clock: Clock = time.monotonic,
         sleep: Sleep = asyncio.sleep,
@@ -111,25 +122,46 @@ class HttpFetcher:
         self._client = client
         self._limiter = limiter
         self._max_attempts = max_attempts
+        self._max_seconds = max_seconds
         self._sleep = sleep
         self._cache = _TtlCache(cache_entries, clock)
 
-    async def get_json(self, url: str, params: Mapping[str, str | int], *, ttl: float) -> Fetched:
-        """GET a JSON document, reusing a cached copy younger than ``ttl`` seconds."""
+    async def get[T](
+        self,
+        url: str,
+        params: Mapping[str, str | int],
+        *,
+        ttl: float,
+        parse: Callable[[Fetched], T],
+    ) -> T:
+        """GET a JSON document and parse it, reusing a copy younger than ``ttl`` seconds.
+
+        Only answers that ``parse`` accepts are cached. Some providers send errors with
+        HTTP 200, and those must not be remembered.
+        """
+        if self._client.is_closed:
+            raise ConfigurationError("This client is closed")
         key = (url, tuple(sorted((name, str(value)) for name, value in params.items())))
         cached = self._cache.get(key)
         if cached is not None:
             body, observed_at = cached
-            return Fetched(json.loads(body), observed_at)
+            return parse(Fetched(json.loads(body), observed_at))
 
-        response = await self._request(url, params)
+        try:
+            async with asyncio.timeout(self._max_seconds):
+                response = await self._request(url, params)
+        except TimeoutError as error:
+            raise ProviderUnavailableError(
+                f"No answer from {url} within {self._max_seconds:g} seconds"
+            ) from error
         observed_at = now_utc()
         try:
             data = json.loads(response.content)
         except ValueError as error:
             raise InvalidResponseError(f"{url} did not return JSON") from error
+        result = parse(Fetched(data, observed_at))
         self._cache.put(key, response.content, observed_at, ttl)
-        return Fetched(data, observed_at)
+        return result
 
     async def _request(self, url: str, params: Mapping[str, str | int]) -> httpx.Response:
         for attempt in range(1, self._max_attempts + 1):
@@ -140,7 +172,7 @@ class HttpFetcher:
             cause: Exception | None = None
             try:
                 response = await self._client.get(url, params=dict(params))
-            except httpx.TransportError as error:
+            except httpx.RequestError as error:
                 problem, cause = f"{type(error).__name__} for {url}", error
             else:
                 status = response.status_code
@@ -179,9 +211,11 @@ def _parse_retry_after(value: str | None) -> float | None:
     if value is None:
         return None
     try:
-        return max(0.0, float(value))
+        seconds = float(value)
     except ValueError:
         pass
+    else:
+        return max(0.0, seconds) if math.isfinite(seconds) else None
     try:
         return max(0.0, (to_utc(parsedate_to_datetime(value)) - now_utc()).total_seconds())
     except ValueError:

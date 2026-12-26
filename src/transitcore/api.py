@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from importlib.metadata import version
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Query, Request
@@ -13,6 +14,7 @@ from pydantic import AwareDatetime, BaseModel
 from transitcore.client import TransitClient
 from transitcore.errors import (
     AmbiguousStopError,
+    InvalidArgumentError,
     InvalidResponseError,
     ProviderUnavailableError,
     RateLimitedError,
@@ -26,6 +28,7 @@ from transitcore.providers import Capability
 
 # First match wins, so subclasses come before their parents.
 _STATUS_CODES: tuple[tuple[type[TransitError], int], ...] = (
+    (InvalidArgumentError, 422),
     (StopNotFoundError, 404),
     (AmbiguousStopError, 409),
     (UnsupportedCapabilityError, 501),
@@ -74,7 +77,7 @@ def create_app(client: TransitClient | None = None) -> FastAPI:
 
     app = FastAPI(
         title="TransitCore",
-        version="0.1.0",
+        version=version("transitcore"),
         description="Normalised German public transport data. "
         "A delay of `null` means unknown, not on time.",
         lifespan=lifespan,
@@ -141,6 +144,7 @@ def create_app(client: TransitClient | None = None) -> FastAPI:
         origin: StopText,
         destination: StopText,
         when: When = None,
+        arrive_by: Annotated[bool, Query(description="Treat `when` as the latest arrival")] = False,
         limit: Annotated[int, Query(ge=1, le=6)] = 3,
         deutschlandticket_only: bool = False,
     ) -> list[Journey]:
@@ -148,6 +152,7 @@ def create_app(client: TransitClient | None = None) -> FastAPI:
             origin,
             destination,
             when=when,
+            arrive_by=arrive_by,
             limit=limit,
             deutschlandticket_only=deutschlandticket_only,
         )
