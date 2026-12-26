@@ -6,11 +6,13 @@ Typed, async Python access to German public transport data. It turns raw provide
 import asyncio
 from transitcore import TransitClient
 
+
 async def main():
     async with TransitClient(provider="vrr") as client:
         stations = await client.search_stations("Bochum Hbf")
         departures = await client.departures(stations[0])
         journeys = await client.journeys(origin="Bochum Hbf", destination="Dortmund Hbf")
+
 
 asyncio.run(main())
 ```
