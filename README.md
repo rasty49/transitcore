@@ -43,6 +43,12 @@ uv run transitcore departures "Bochum Hbf"
 
 ## Use it in Python
 
+In your own project:
+
+```bash
+uv add git+https://github.com/rasty49/transitcore --tag v0.1.0
+```
+
 ```python
 import asyncio
 
