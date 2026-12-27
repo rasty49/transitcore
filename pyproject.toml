@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Typed async Python interface to German public transport data"
 readme = "README.md"
 license = "MIT"
+authors = [{ name = "Rasti Salam Mohammed" }]
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 keywords = ["public-transport", "germany", "vrr", "departures", "deutschlandticket"]

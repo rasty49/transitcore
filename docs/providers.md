@@ -36,6 +36,23 @@ The agreement does not mention caches, examples or screenshots. We take the care
 
 **If you build on TransitCore, you must show `provenance.attribution` to your users.** `Stop` has no such field, so name the source next to search results as well.
 
+## Cancellations: an unverified assumption
+
+**We have never seen a cancelled trip in a VRR answer.** None occurred during our live tests, and we have no official description of the format. The parser accepts two forms. They come from general knowledge of such systems, not from VRR:
+
+| Field in the answer | Read as cancelled if |
+|---|---|
+| `isCancelled` | it is `true` |
+| `realtimeStatus` | one entry contains `CANCELLED`, such as `TRIP_CANCELLED` |
+
+In a journey, the flag is read on each leg and each stop. On a board, it is read on the departure or arrival.
+
+- **If the assumption is wrong,** a cancelled trip looks like a normal one: `cancelled` is `False`. Nothing warns you.
+- **The tests** use invented records with these two fields. They show that the code does what we assume. They do not show that VRR does.
+- **Until it is verified,** do not rely on `cancelled` for VRR. Also show your users the messages from `client.disruptions(...)`.
+
+**How to verify it:** when a cancellation is announced elsewhere, run `uv run transitcore departures "NAME OF THE STOP" --json` for that stop. If `cancelled` is `true` for this trip, the assumption holds for boards. If not, the raw answer has to be inspected. When reporting it, name the fields only: the terms do not allow publishing whole answers.
+
 ## Ticket rules
 
-The general rules follow public descriptions of the Deutschlandticket. The exceptions in `tickets/reported_exceptions.toml` come from press reports, have dates, and have not been confirmed by Deutsche Bahn.
+They are the same for all providers. See [tickets.md](tickets.md).

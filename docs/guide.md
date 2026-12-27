@@ -112,7 +112,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-With `deutschlandticket_only`, journeys with an `unknown` verdict are left out too.
+With `deutschlandticket_only`, journeys with an `unknown` verdict are left out too. The rules and their sources are in [tickets.md](tickets.md).
 
 ## Test your own application
 

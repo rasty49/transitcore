@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -16,8 +17,7 @@ from transitcore.models import (
 )
 from transitcore.tickets import judge_journey, judge_leg
 
-AFTER_CHANGE = datetime(2026, 12, 20, 12, tzinfo=UTC)
-BEFORE_CHANGE = datetime(2026, 12, 12, 12, tzinfo=UTC)
+CHECKED_DAY = datetime(2026, 12, 20, 12, tzinfo=UTC)
 
 
 def make_leg(
@@ -25,7 +25,7 @@ def make_leg(
     category: str | None = None,
     *,
     ends: tuple[str, str] = ("Bochum Hbf", "Essen Hbf"),
-    day: datetime = AFTER_CHANGE,
+    day: datetime = CHECKED_DAY,
     operator: str | None = None,
     country: str = "de",
 ) -> Leg:
@@ -72,14 +72,75 @@ def test_leg_rules(leg: Leg, expected: str) -> None:
     assert verdict.reason
 
 
+def long_distance(category: str | None, start: str, end: str, **values: Any) -> str:
+    mode = values.pop("mode", TransportMode.LONG_DISTANCE_RAIL)
+    return judge_leg(make_leg(mode, category, ends=(start, end), **values)).status
+
+
 @pytest.mark.parametrize(
-    ("day", "expected"), [(BEFORE_CHANGE, "unknown"), (AFTER_CHANGE, "not_eligible")]
+    ("start", "end", "expected"),
+    [
+        ("Dortmund Hbf", "Siegen Hbf", "eligible"),
+        ("Siegen-Weidenau", "Dortmund Hbf", "eligible"),
+        ("Stuttgart Hbf", "Konstanz", "eligible"),
+        ("Stuttgart Hbf", "Singen (Hohentwiel)", "eligible"),
+        ("Rostock Hbf", "Hamburg Hbf", "eligible"),
+        ("Rostock Hbf", "Stralsund Hbf", "eligible"),
+        ("Bremen Hbf", "Norddeich Mole", "eligible"),
+        ("Bremen Hbf", "Emden Außenhafen", "eligible"),
+        ("Erfurt Hbf", "Gera Hbf", "eligible"),
+        # Named in section 3.1, but excluded by footnote 2 in section 3.3.
+        ("Dortmund Hbf", "Dillenburg", "unknown"),
+        ("Dresden Hbf", "Chemnitz Hbf", "unknown"),
+        ("Lübeck Hbf", "Hamburg Hbf", "unknown"),
+        # Only one end is on a released section, or they are on different ones.
+        ("Dortmund Hbf", "Frankfurt (Main) Hbf", "not_eligible"),
+        ("Dortmund Hbf", "Stuttgart Hbf", "not_eligible"),
+        ("Stuttgart Hbf", "Ulm Hbf", "not_eligible"),
+        # Names that only look alike.
+        ("Hamburg Hbf", "Hamburg-Harburg", "not_eligible"),
+        ("Bremen Hbf", "Nordenham", "not_eligible"),
+        ("Bochum Hbf", "Essen Hbf", "not_eligible"),
+    ],
 )
-def test_reported_exception_expires(day: datetime, expected: str) -> None:
-    """Dortmund to Dillenburg reportedly ended with the change on 13 December 2026."""
-    ends = ("Dortmund Hbf", "Siegen Hbf")
-    leg = make_leg(TransportMode.LONG_DISTANCE_RAIL, "IC", ends=ends, day=day)
-    assert judge_leg(leg).status == expected
+def test_released_sections_of_the_tariff(start: str, end: str, expected: str) -> None:
+    assert long_distance("IC", start, end) == expected
+
+
+def test_only_the_released_trains_count() -> None:
+    ends = ("Rostock Hbf", "Stralsund Hbf")
+    assert long_distance("ICE", *ends) == "unknown"
+    assert long_distance(None, *ends) == "unknown"
+    assert long_distance("EC", *ends) == "not_eligible"
+    assert long_distance("IC", *ends, operator="Flix SE") == "not_eligible"
+
+
+def test_long_distance_companies_with_regional_names() -> None:
+    """The tariff excludes them "regardless of the category", for example RE."""
+    values = {"mode": TransportMode.REGIONAL_RAIL, "operator": "DB Fernverkehr AG"}
+    assert long_distance("RE", "Bochum Hbf", "Essen Hbf", **values) == "not_eligible"
+    assert long_distance("RE", "Dortmund Hbf", "Siegen Hbf", **values) == "eligible"
+
+
+@pytest.mark.parametrize(
+    ("moment", "expected"),
+    [
+        (datetime(2026, 12, 7, 22, 30, tzinfo=UTC), "unknown"),
+        (datetime(2026, 12, 7, 23, 30, tzinfo=UTC), "eligible"),  # 8 December in Germany
+        (datetime(2027, 12, 11, 22, 30, tzinfo=UTC), "eligible"),
+        (datetime(2027, 12, 11, 23, 30, tzinfo=UTC), "unknown"),
+    ],
+)
+def test_the_tariff_counts_only_for_dates_it_was_checked_for(
+    moment: datetime, expected: str
+) -> None:
+    assert long_distance("IC", "Dortmund Hbf", "Siegen Hbf", day=moment) == expected
+
+
+def test_dortmund_to_siegen_did_not_end_in_december_2026() -> None:
+    """Regression: press reports said so. The official tariff still lists the section."""
+    after = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    assert long_distance("IC", "Dortmund Hbf", "Siegen Hbf", day=after) == "eligible"
 
 
 def test_crossing_the_border_is_unknown() -> None:
@@ -88,23 +149,6 @@ def test_crossing_the_border_is_unknown() -> None:
         update={"stop": Stop(id="nl:1:Venlo", name="Venlo", provider="test")}
     )
     assert judge_leg(leg.model_copy(update={"destination": abroad})).status == "unknown"
-
-
-def test_validity_uses_the_german_date() -> None:
-    late_evening_utc = datetime(2026, 12, 12, 23, 30, tzinfo=UTC)  # already 13 December in Berlin
-    ends = ("Dortmund Hbf", "Siegen Hbf")
-    leg = make_leg(TransportMode.LONG_DISTANCE_RAIL, "IC", ends=ends, day=late_evening_utc)
-    assert judge_leg(leg).status is TicketStatus.NOT_ELIGIBLE
-
-
-def test_exception_needs_both_ends_and_the_category() -> None:
-    def status(category: str, destination: str) -> str:
-        ends = ("Stuttgart Hbf", destination)
-        return judge_leg(make_leg(TransportMode.LONG_DISTANCE_RAIL, category, ends=ends)).status
-
-    assert status("IC", "Konstanz") == "unknown"
-    assert status("IC", "Ulm Hbf") == "not_eligible"
-    assert status("ICE", "Konstanz") == "not_eligible"
 
 
 def test_journey_takes_the_worst_leg() -> None:

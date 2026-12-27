@@ -205,7 +205,7 @@ def _line(transportation: Json) -> Line:
 
 
 def _is_cancelled(record: Json) -> bool:
-    """No cancellation was seen while testing live, so accept both known spellings."""
+    """UNVERIFIED: no cancellation was seen live. See docs/providers.md."""
     statuses = record.get("realtimeStatus") or []
     return record.get("isCancelled") is True or any("CANCELLED" in s for s in statuses)
 

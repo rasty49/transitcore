@@ -79,6 +79,7 @@ All of these were observed on the live service. The library also limits its requ
 ## Documentation
 
 - [Guide](docs/guide.md): errors, missing data, tickets, your own tests
+- [Tickets](docs/tickets.md): each Deutschlandticket rule with its source
 - [API reference](docs/reference.md): generated from the code
 - [Providers](docs/providers.md): what each one can do, and the terms of the data
 - [Architecture](docs/architecture.md): structure and the reasons behind it
@@ -88,8 +89,8 @@ All of these were observed on the live service. The library also limits its requ
 
 - **One real provider.** Only VRR is implemented. Long-distance and nationwide journeys are only as good as VRR's answer.
 - **Not for public services yet.** VRR's open server is for research, testing and hobby use. Anything else needs an agreement with VRR.
-- **Cancellations were never seen live.** None occurred in our live tests, so that format is an assumption, tested with invented data.
-- **Ticket verdicts are guidance.** Reported exceptions for long-distance trains come from press articles and lead to `unknown`.
+- **Cancellations are unverified for VRR.** None occurred in our live tests, so the [format is an assumption](docs/providers.md#cancellations-an-unverified-assumption). A cancelled trip could look normal.
+- **Ticket verdicts are guidance.** They follow the [official tariff of 8 December 2026](docs/tickets.md). Where it is unclear, the answer is `unknown`.
 - **The repeated hour in autumn.** VRR cannot tell the two passes apart. A departure board for the second one is corrected or refused. Journeys can start up to an hour early.
 
 ## Development

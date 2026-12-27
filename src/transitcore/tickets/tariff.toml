@@ -1,0 +1,51 @@
+# Long-distance trains that the Deutschlandticket covers, from the official tariff.
+#
+# The tariff lists sections by their end points only. The stops in between are those at which
+# at least five IC trains called in April and May 2026, according to Deutsche Bahn data
+# (piebro/deutsche-bahn-data, CC BY 4.0).
+
+[source]
+title = "Tarifbedingungen für das Deutschland-Ticket der Deutschlandtarifverbund GmbH"
+url = "https://www.deutschlandtarifverbund.de/wp-content/uploads/2026/12/20261207_TB-DTX_V17.Dez_2026.pdf"
+sha256 = "867f38da1bc4f1a14281a8482b988d9ec98db69ed0cc5f9c79d388583f533dae"
+checked = 2026-12-27
+valid_from = 2026-12-08   # Date of this edition. We have not read earlier ones.
+review_by = 2027-12-11    # Our choice: the last day before the next timetable change.
+
+# Only IC trains are listed as covered. The tariff allows "IC/ICE" on these sections, but
+# names single ICE trains, and the last of those permissions ended on 12 December 2026.
+#
+# "unclear": section 3.1 of the tariff includes the place, but footnote 2 in section 3.3
+# excludes long-distance trains in its local network (RMV, SH-Tarif, VVO, VMS), or the stop
+# was not found in the data.
+
+[[section]]
+name = "Dortmund Hbf - Dillenburg"
+stops = ["Dortmund Hbf", "Witten", "Iserlohn-Letmathe", "Letmathe", "Altena", "Werdohl", "Plettenberg", "Finnentrop", "Lennestadt", "Kreuztal", "Siegen"]
+unclear = ["Haiger", "Dillenburg"]
+
+[[section]]
+name = "Stuttgart Hbf - Singen/Konstanz"
+stops = ["Stuttgart", "Böblingen", "Herrenberg", "Gäufelden", "Bondorf", "Eutingen", "Horb", "Sulz", "Oberndorf", "Rottweil", "Spaichingen", "Tuttlingen", "Engen", "Singen", "Radolfzell", "Konstanz"]
+
+[[section]]
+name = "Bremen Hbf - Norddeich Mole/Emden Außenhafen"
+stops = ["Bremen Hbf", "Delmenhorst", "Hude", "Oldenburg", "Bad Zwischenahn", "Westerstede-Ocholt", "Augustfehn", "Leer", "Emden", "Marienhafe", "Norden", "Norddeich"]
+
+[[section]]
+name = "Rostock Hbf - Stralsund Hbf"
+stops = ["Rostock Hbf", "Ribnitz-Damgarten", "Velgast", "Stralsund"]
+
+[[section]]
+name = "Rostock Hbf - Hamburg Hbf"
+stops = ["Rostock Hbf", "Bützow", "Bad Kleinen", "Hamburg Hbf"]
+unclear = ["Schwerin", "Lübeck"]
+
+[[section]]
+name = "Erfurt - Gera"
+stops = ["Erfurt Hbf", "Weimar", "Jena", "Stadtroda", "Hermsdorf-Klosterlausnitz", "Gera Hbf"]
+
+[[section]]
+name = "Dresden Hbf - Chemnitz Hbf"
+stops = []
+unclear = ["Dresden", "Freiberg", "Chemnitz"]

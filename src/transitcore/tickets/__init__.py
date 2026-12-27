@@ -1,7 +1,8 @@
 """Deutschlandticket eligibility.
 
-Providers do not report eligibility, so it is derived from general rules. When a rule
-does not clearly apply, the verdict is ``UNKNOWN``. It is guidance, not a guarantee.
+Providers do not report eligibility, so it is derived from the official tariff (see
+``tariff.toml`` and ``docs/tickets.md``). When no rule clearly applies, the verdict is
+``UNKNOWN``. It is guidance for second class, not a guarantee.
 """
 
 from __future__ import annotations
@@ -12,9 +13,9 @@ from datetime import date
 from functools import cache
 from importlib.resources import files
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel
 
-from transitcore.models import Leg, TicketStatus, TicketVerdict, TransportMode
+from transitcore.models import Leg, Line, TicketStatus, TicketVerdict, TransportMode
 from transitcore.timeutil import to_berlin
 
 _COVERED_MODES = frozenset(
@@ -47,17 +48,32 @@ _LONG_DISTANCE_CATEGORIES = frozenset(
 )
 
 
-class _ReportedException(BaseModel):
-    categories: frozenset[str]
-    towns: tuple[str, ...]
-    valid_from: date = date.min
-    valid_to: date = date.max
+class _Source(BaseModel):
+    title: str
+    url: str
+    sha256: str
+    checked: date
+    valid_from: date
+    review_by: date
+
+
+class _Section(BaseModel):
+    """A section on which some long-distance trains are covered."""
+
+    name: str
+    stops: tuple[str, ...]
+    unclear: tuple[str, ...] = ()
+
+
+class _Tariff(BaseModel):
+    source: _Source
+    section: tuple[_Section, ...]
 
 
 @cache
-def _reported_exceptions() -> list[_ReportedException]:
-    text = files(__package__).joinpath("reported_exceptions.toml").read_text(encoding="utf-8")
-    return TypeAdapter(list[_ReportedException]).validate_python(tomllib.loads(text)["exception"])
+def _tariff() -> _Tariff:
+    text = files(__package__).joinpath("tariff.toml").read_text(encoding="utf-8")
+    return _Tariff.model_validate(tomllib.loads(text))
 
 
 def judge_leg(leg: Leg) -> TicketVerdict:
@@ -69,22 +85,22 @@ def judge_leg(leg: Leg) -> TicketVerdict:
     if (
         line.mode is TransportMode.LONG_DISTANCE_RAIL
         or category in _LONG_DISTANCE_CATEGORIES
-        or (line.operator is not None and "flix" in line.operator.name.casefold())
+        or _is_long_distance_company(line)
     ):
-        if _has_reported_exception(leg, category):
-            return _verdict(
-                TicketStatus.UNKNOWN,
-                f"{line.name}: long-distance train with a reported but unconfirmed exception",
-            )
-        return _verdict(TicketStatus.NOT_ELIGIBLE, f"{line.name} is a long-distance train")
+        return _judge_long_distance(leg, line, category)
     if line.mode is TransportMode.FLIGHT:
         return _verdict(TicketStatus.NOT_ELIGIBLE, f"{line.name} is a flight")
+    if line.mode is TransportMode.ON_DEMAND:
+        return _verdict(TicketStatus.UNKNOWN, f"{line.name}: a surcharge may apply")
     if line.mode not in _COVERED_MODES:
         return _verdict(TicketStatus.UNKNOWN, f"{line.name}: no general rule for {line.mode}")
     if line.mode is TransportMode.REGIONAL_RAIL and not category:
         return _verdict(TicketStatus.UNKNOWN, f"{line.name}: the train category is missing")
     if not all(call.stop.id.startswith("de:") for call in (leg.origin, leg.destination)):
-        return _verdict(TicketStatus.UNKNOWN, f"{line.name} may leave Germany")
+        return _verdict(
+            TicketStatus.UNKNOWN,
+            f"{line.name} leaves Germany, where only some sections are covered",
+        )
     return _verdict(TicketStatus.ELIGIBLE, f"{line.name} is regional or local transport")
 
 
@@ -98,16 +114,47 @@ def judge_journey(legs: Sequence[Leg]) -> TicketVerdict:
     return _verdict(TicketStatus.ELIGIBLE, "Every leg is regional or local transport")
 
 
-def _has_reported_exception(leg: Leg, category: str) -> bool:
+def _company(line: Line) -> str:
+    return line.operator.name.casefold() if line.operator else ""
+
+
+def _is_long_distance_company(line: Line) -> bool:
+    """DB Fernverkehr and Flix can also run trains under regional names such as "RE"."""
+    return any(name in _company(line) for name in ("db fernverkehr", "flix"))
+
+
+def _judge_long_distance(leg: Leg, line: Line, category: str) -> TicketVerdict:
+    """Not covered, except for some trains of DB Fernverkehr on the sections in the tariff."""
+    not_covered = _verdict(TicketStatus.NOT_ELIGIBLE, f"{line.name} is a long-distance train")
+    if "flix" in _company(line) or category in _LONG_DISTANCE_CATEGORIES - {"IC", "ICE"}:
+        return not_covered
+    ends = (leg.origin.stop.name, leg.destination.stop.name)
+    for section in _tariff().section:
+        if not all(_is_at(end, section.stops + section.unclear) for end in ends):
+            continue
+        certain = all(_is_at(end, section.stops) for end in ends)
+        if not certain or category in ("", "ICE"):
+            reason = f"{line.name}: the tariff is unclear about this train on {section.name}"
+            return _verdict(TicketStatus.UNKNOWN, reason)
+        if not _was_checked_for(leg):
+            reason = f"{line.name}: released on {section.name}, but not checked for this date"
+            return _verdict(TicketStatus.UNKNOWN, reason)
+        return _verdict(TicketStatus.ELIGIBLE, f"{line.name} is released on {section.name}")
+    return not_covered
+
+
+def _was_checked_for(leg: Leg) -> bool:
     if leg.origin.departure is None:
         return False
-    day = to_berlin(leg.origin.departure.planned).date()
-    ends = (leg.origin.stop.name, leg.destination.stop.name)
+    source = _tariff().source
+    return source.valid_from <= to_berlin(leg.origin.departure.planned).date() <= source.review_by
+
+
+def _is_at(stop: str, places: tuple[str, ...]) -> bool:
+    """Whether a stop such as "Siegen Hbf" or "Siegen-Weidenau" belongs to one of the places."""
     return any(
-        category in rule.categories
-        and rule.valid_from <= day <= rule.valid_to
-        and all(end.startswith(rule.towns) for end in ends)
-        for rule in _reported_exceptions()
+        stop.startswith(place) and not stop[len(place) : len(place) + 1].isalpha()
+        for place in places
     )
 
 
